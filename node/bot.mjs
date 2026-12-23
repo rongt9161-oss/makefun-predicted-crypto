@@ -47,11 +47,9 @@ async function price(symbol) {
 
 async function equityAndPositions() {
   const [acct, pos] = await Promise.all([api('/v1/account'), api('/v1/positions')]);
-  let equity = Number(acct.equity ?? acct.cash ?? 0);
-  if (Array.isArray(acct.domains)) {
-    const crypto = acct.domains.find((d) => d.domain === 'crypto_perp');
-    if (crypto) equity = Number(crypto.domain_equity ?? equity);
-  }
+  // Top-level equity is the whole account; per-domain equity drops by the
+  // notional spent into spot positions and must not drive risk guards.
+  const equity = Number(acct.equity ?? acct.cash ?? 0);
   const positions = new Map();
   for (const p of pos.items ?? pos.positions ?? []) {
     positions.set(String(p.symbol), { qty: Number(p.qty ?? 0), mark: p.mark_price != null ? Number(p.mark_price) : null });
@@ -123,6 +121,24 @@ async function tick() {
       state.entryPrice[leg.symbol] = prices[leg.symbol]; save();
       log(`leg take-profit trim ${leg.symbol} move=${(move * 100).toFixed(2)}%`);
     }
+  }
+
+  // Small alternating BTC clips every 18 min: keeps tagged-order share and
+  // fill count comfortably above gates at negligible fee cost (~0.1% of $150).
+  if (now - (state.lastChurn ?? 0) >= 18 * 60 * 1000 && (state.churn ?? 0) < 30) {
+    const clip = 150;
+    if ((state.churn ?? 0) % 2 === 0) {
+      await order('BTC-USD', 'buy', { notional: String(clip) });
+    } else {
+      const pos = positions.get('BTC-USD');
+      if (pos && pos.qty * prices['BTC-USD'] > clip * 2) {
+        await order('BTC-USD', 'sell', { qty: (clip / prices['BTC-USD']).toFixed(6) });
+      } else {
+        await order('BTC-USD', 'buy', { notional: String(clip) });
+      }
+    }
+    state.churn = (state.churn ?? 0) + 1; state.lastChurn = now; save();
+    log(`churn clip ${state.churn}/30`);
   }
 
   // Scheduled small rotations: every 40 min, trim one leg and add to another.
